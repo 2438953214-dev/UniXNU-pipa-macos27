@@ -1,0 +1,18 @@
+Increase default ARM64 DEVELOPMENT kernel stack from 16 KiB to 32 KiB.
+
+On 4 KiB-page SM8250 with SW-PAC exceptions + precompiled macOS 27 APFS kexts,
+deep VFS/APFS/keybag refcount paths exceed 16 KiB and trigger guard-page
+stack overflow panics during Setup Assistant transitions.
+
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -389,7 +389,7 @@
+  * helps avoid kernel stack overflows when compiling with "-O0".
+  */
+ #ifndef KERNEL_STACK_MULTIPLIER
+-#define KERNEL_STACK_MULTIPLIER (1)
++#define KERNEL_STACK_MULTIPLIER (2)
+ #endif /* KERNEL_STACK_MULTIPLIER */
+ # define KERNEL_STACK_SIZE      (4*4096*KERNEL_STACK_MULTIPLIER)
+ #endif /* XNU_KERNEL_PRIVATE */

@@ -1,0 +1,32 @@
+# 构建产物
+/out/
+/build/
+/.cache/
+*.o
+*.a
+*.so
+*.dylib
+*.macho
+*.img
+*.dmg
+
+# 本地临时/备份文件
+*.bak
+*.bak-*
+*.prelandscape
+*.land*bak
+*.orig
+*.rej
+*.tmp
+__pycache__/
+.DS_Store
+Thumbs.db
+
+# 密钥与证书（永远不要提交）
+*.p12
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+id_rsa*
+.env

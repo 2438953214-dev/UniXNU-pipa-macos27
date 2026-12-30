@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Tier 2 Trap-Once Dynamic In-Place Code Patcher (`PipaSwPacPatcher`) for Xiaomi Pad 6 (pipa, SM8250)
+// under UniXNU (macOS 27 / iPadOS 26/27).
+//
+// Execution context & safety invariants:
+//   - Called synchronously from Tier 3 (`PipaSwPac`) inside EL0 or non-reentrant EL1 trap handling.
+//   - ZERO heap allocation, ZERO locks, ZERO sleeping, ZERO user-space page faults:
+//     uses hardware ARM64 `AT S1E0R` / `AT S1E1R` + `PAR_EL1` to resolve VA -> PA lock-free,
+//     validates Normal Cacheable memory + `[gPhysBase, gPhysBase + gPhysSize)` DRAM bounds,
+//     obtains the writable kernel direct-map alias via `phystokv(pa)`, performs an atomic
+//     compare-and-swap (`__atomic_compare_exchange_n`) verifying the backing word matches `orig_insn`,
+//     and issues exact PoU cache coherency: `dsb ish; dc cvau; dsb ish; ic ivau; dsb ish; isb`.
+//   - Strictly gated by `sw-pac-rewrite=1` AND `canonical_mode != 0`.
+//   - Pure encoding/rewriting/bounds/CAS engine lives in SwPacPatcherBoard.h (host-tested by SwPacPatcherTests.c).
+#include <stdint.h>
+#include <stddef.h>
+
+#include "PipaSwPacPatcher.h"
+extern "C" {
+#include "SwPacPatcherBoard.h"
+}
+
+extern "C" {
+extern uint64_t gPhysBase;
+extern uint64_t gPhysSize;
+uintptr_t phystokv(uint64_t pa);
+int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+int proc_selfpid(void);
+#if defined(XNU_SW_PAC) && XNU_SW_PAC
+int pipa_swpac_pa_is_cs_ready(uint64_t pa) __attribute__((weak_import));
+int pipa_swpac_pa_cs_status(uint64_t pa) __attribute__((weak_import));
+void pipa_swpac_note_patched_pa(uint64_t pa) __attribute__((weak_import));
+#endif
+int snprintf(char *, unsigned long, const char *, ...);
+
+char native_swpac_patcher_row[160];
+volatile uint32_t native_swpac_patcher_stats[18];
+}
+
+namespace {
+
+volatile uint32_t gPatcherClaimed = 0u;
+volatile uint32_t gPatcherReady   = 0u;
+volatile uint32_t gPatcherEnabled    = 0u;
+volatile uint32_t gStandaloneEnabled = 0u;
+volatile uint32_t gFipsPassed        = 0u;
+swpac_patcher_stats_t gStats = {};
+
+// Lock-free hardware VA -> PA translation via ARM64 `AT S1E0R` / `AT S1E1R` + `PAR_EL1`.
+struct XnuPatchCtx {
+    uint64_t last_pa;
+    int      last_cs_rc;
+    int      is_el1;
+};
+
+int xnuVaToPa(void *vctx, uint64_t va, int is_el1, uint64_t *pa_out) {
+#if defined(__aarch64__)
+    XnuPatchCtx *ctx = static_cast<XnuPatchCtx *>(vctx);
+    uint64_t daif = 0ULL;
+    uint64_t par  = 1ULL;
+    // Mask IRQs/FIQs briefly around AT + MRS PAR_EL1 so PAR_EL1 cannot be clobbered by preemption.
+    __asm__ volatile("mrs %[daif], daif\n\tmsr daifset, #3"
+                     : [daif] "=r"(daif) :: "memory");
+    if (is_el1) {
+        __asm__ volatile("at s1e1r, %[va]\n\tisb\n\tmrs %[par], par_el1"
+                         : [par] "=&r"(par) : [va] "r"(va) : "memory");
+    } else {
+        __asm__ volatile("at s1e0r, %[va]\n\tisb\n\tmrs %[par], par_el1"
+                         : [par] "=&r"(par) : [va] "r"(va) : "memory");
+    }
+    __asm__ volatile("msr daif, %[daif]" :: [daif] "r"(daif) : "memory");
+#if defined(XNU_SW_PAC) && XNU_SW_PAC
+    int have_cs = (!is_el1 && (&pipa_swpac_pa_cs_status != nullptr || &pipa_swpac_pa_is_cs_ready != nullptr));
+#else
+    int have_cs = 0;
+#endif
+    int rc = swpac_par_to_pa(par, va, have_cs ? 0ULL : gPhysBase, have_cs ? 0ULL : gPhysSize, pa_out);
+    if (rc != SWPAC_PATCH_OK) {
+        return rc;
+    }
+#if defined(XNU_SW_PAC) && XNU_SW_PAC
+    if (!is_el1) {
+        if (&pipa_swpac_pa_cs_status != nullptr) {
+            int st_rc = pipa_swpac_pa_cs_status(*pa_out);
+            if (st_rc != 1) {
+                if (ctx) ctx->last_cs_rc = st_rc;
+                return SWPAC_PATCH_ERR_FAULT;
+            }
+        } else if (&pipa_swpac_pa_is_cs_ready != nullptr && !pipa_swpac_pa_is_cs_ready(*pa_out)) {
+            return SWPAC_PATCH_ERR_FAULT;
+        }
+    }
+#endif
+    if (ctx) ctx->last_pa = *pa_out;
+    return SWPAC_PATCH_OK;
+#else
+    (void)va;
+    (void)is_el1;
+    (void)pa_out;
+    return SWPAC_PATCH_ERR_FAULT;
+#endif
+}
+
+uint32_t *xnuPaToAlias(void *vctx, uint64_t pa) {
+    XnuPatchCtx *ctx = static_cast<XnuPatchCtx *>(vctx);
+    (void)ctx;
+    int in_phys = (gPhysSize == 0ULL || (pa >= gPhysBase && (pa + 4ULL) <= gPhysBase + gPhysSize));
+    if (!in_phys) {
+#if defined(XNU_SW_PAC) && XNU_SW_PAC
+        if (!ctx || ctx->is_el1 || &pipa_swpac_pa_is_cs_ready == nullptr || !pipa_swpac_pa_is_cs_ready(pa)) {
+            return nullptr;
+        }
+#else
+        return nullptr;
+#endif
+    }
+    uintptr_t kv = phystokv(pa);
+    return kv ? reinterpret_cast<uint32_t *>(kv) : nullptr;
+}
+
+int xnuCasU32(void *, uint32_t *alias, uint32_t *expected, uint32_t desired) {
+    return __atomic_compare_exchange_n(alias, expected, desired, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+void xnuSyncIcache(void *, uint64_t alias_va, uint64_t exec_va) {
+#if defined(__aarch64__)
+    // Clean D-cache to PoU on the written kernel alias, then invalidate I-cache to PoU across ISH
+    // on the execution VA (and alias VA if distinct, covering both VIPT and PIPT I-caches).
+    __asm__ volatile(
+        "dsb ish\n\t"
+        "dc cvau, %[alias]\n\t"
+        "dsb ish\n\t"
+        "ic ivau, %[exec]\n\t"
+        "dsb ish\n\t"
+        "isb\n\t"
+        :
+        : [alias] "r"(alias_va), [exec] "r"(exec_va)
+        : "memory"
+    );
+    if (alias_va != exec_va) {
+        __asm__ volatile(
+            "ic ivau, %[alias]\n\t"
+            "dsb ish\n\t"
+            "isb\n\t"
+            :
+            : [alias] "r"(alias_va)
+            : "memory"
+        );
+    }
+#else
+    (void)alias_va;
+    (void)exec_va;
+#endif
+}
+
+inline void mirrorStatsToTelemetry() {
+    native_swpac_patcher_stats[0]  = gStats.patched_total;
+    native_swpac_patcher_stats[1]  = gStats.patched_el0;
+    native_swpac_patcher_stats[2]  = gStats.patched_el1;
+    native_swpac_patcher_stats[3]  = gStats.refused_mode;
+    native_swpac_patcher_stats[4]  = gStats.refused_opcode;
+    native_swpac_patcher_stats[5]  = gStats.refused_range;
+    native_swpac_patcher_stats[6]  = gStats.refused_cas;
+    native_swpac_patcher_stats[7]  = gStats.refused_fault;
+    native_swpac_patcher_stats[8]  = gStats.already_patched;
+    native_swpac_patcher_stats[9]  = gStats.patched_ret;
+    native_swpac_patcher_stats[10] = gStats.patched_br;
+    native_swpac_patcher_stats[11] = gStats.patched_blr;
+    native_swpac_patcher_stats[12] = gStats.patched_nop;
+    native_swpac_patcher_stats[13] = gStats.patched_ldraa;
+    native_swpac_patcher_stats[14] = gPatcherEnabled;
+    native_swpac_patcher_stats[15] = gStats.patched_ldapr;
+    native_swpac_patcher_stats[16] = gStats.patched_pstate;
+    native_swpac_patcher_stats[17] = gStats.patched_batch;
+}
+
+void formatRow() {
+    snprintf(native_swpac_patcher_row, sizeof(native_swpac_patcher_row),
+             "en=%u tot=%u(%u/%u) b=%u r=%u br=%u bl=%u n=%u ld=%u lc=%u ps=%u ref=%u/%u/%u/%u/%u",
+             gPatcherEnabled, gStats.patched_total, gStats.patched_el0, gStats.patched_el1,
+             gStats.patched_batch, gStats.patched_ret, gStats.patched_br, gStats.patched_blr,
+             gStats.patched_nop, gStats.patched_ldraa, gStats.patched_ldapr, gStats.patched_pstate,
+             gStats.refused_mode, gStats.refused_opcode, gStats.refused_range,
+             gStats.refused_cas, gStats.refused_fault);
+}
+
+}  // namespace
+
+extern "C" void pipa_swpac_patcher_init(void) {
+    if (__atomic_load_n(&gPatcherReady, __ATOMIC_ACQUIRE) != 0u) return;
+    if (__atomic_exchange_n(&gPatcherClaimed, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        // Another CPU is finishing boot-arg parse; return without spinning in trap context.
+        return;
+    }
+    uint32_t rewrite = 0u;
+    if (PE_parse_boot_argn("sw-pac-rewrite", &rewrite, sizeof(rewrite)) && rewrite != 0u) {
+        __atomic_store_n(&gPatcherEnabled, 1u, __ATOMIC_RELEASE);
+    }
+    uint32_t standalone = 0u;
+    PE_parse_boot_argn("sw-pac-standalone", &standalone, sizeof(standalone));
+    __atomic_store_n(&gStandaloneEnabled, standalone ? 1u : 0u, __ATOMIC_RELEASE);
+    mirrorStatsToTelemetry();
+    formatRow();
+    __atomic_store_n(&gPatcherReady, 1u, __ATOMIC_RELEASE);
+}
+
+extern "C" int pipa_swpac_patcher_is_enabled(void) {
+    if (__atomic_load_n(&gPatcherReady, __ATOMIC_ACQUIRE) == 0u) {
+        pipa_swpac_patcher_init();
+    }
+    return __atomic_load_n(&gPatcherEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
+                                    int is_el1, int canonical_mode) {
+    if (__atomic_load_n(&gPatcherReady, __ATOMIC_ACQUIRE) == 0u) {
+        pipa_swpac_patcher_init();
+        if (__atomic_load_n(&gPatcherReady, __ATOMIC_ACQUIRE) == 0u) {
+            return SWPAC_PATCH_ERR_DISABLED;
+        }
+    }
+    int enabled = __atomic_load_n(&gPatcherEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
+    if (!enabled) return SWPAC_PATCH_ERR_DISABLED;
+
+    // Defer EL0 in-place patching until after early boot cc_fips_test (pid 10)
+    // has verified libcorecrypto.dylib's unmodified __TEXT FIPS HMAC in RAM.
+    if (!is_el1 && __atomic_load_n(&gFipsPassed, __ATOMIC_ACQUIRE) == 0u) {
+        if (proc_selfpid() >= 25) {
+            __atomic_store_n(&gFipsPassed, 1u, __ATOMIC_RELEASE);
+        } else {
+            return SWPAC_PATCH_ERR_DISABLED;
+        }
+    }
+
+    // Allow EL0 Tier 2 patching on uncompressed dyld_shared_cache [0x180000000, 0x280000000)
+    // and standalone 64-bit Mach-O executables [0x100000000, 0x180000000) (safe under
+    // 08-decmpfs-swpac-verify-clean.patch + pipa_swpac_pa_is_cs_ready(); opt-out sw-pac-standalone=0).
+    int allowStandalone = __atomic_load_n(&gStandaloneEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
+    if (!is_el1 && !swpac_patcher_el0_va_allowed(va, allowStandalone)) {
+        return SWPAC_PATCH_ERR_DISABLED;
+    }
+
+    XnuPatchCtx ctx = { 0ULL, 0, is_el1 };
+    const swpac_patcher_ops_t ops = {
+        xnuVaToPa,
+        xnuPaToAlias,
+        xnuCasU32,
+        xnuSyncIcache,
+        &ctx
+    };
+
+    swpac_patcher_stats_t delta = {};
+    (void)allowStandalone;
+    int rc = swpac_patcher_apply(enabled, va, orig_insn, is_el1, canonical_mode, &ops, &delta);
+#if defined(XNU_SW_PAC) && XNU_SW_PAC
+    if (rc == SWPAC_PATCH_OK && !is_el1 && ctx.last_pa != 0ULL && &pipa_swpac_note_patched_pa != nullptr) {
+        pipa_swpac_note_patched_pa(ctx.last_pa);
+    }
+#endif
+
+    // Accumulate lock-free atomic counters so concurrent EL0/EL1 traps on SMP never lose counts.
+    if (delta.patched_total)   __atomic_fetch_add(&gStats.patched_total,   delta.patched_total,   __ATOMIC_RELAXED);
+    if (delta.patched_el0)     __atomic_fetch_add(&gStats.patched_el0,     delta.patched_el0,     __ATOMIC_RELAXED);
+    if (delta.patched_el1)     __atomic_fetch_add(&gStats.patched_el1,     delta.patched_el1,     __ATOMIC_RELAXED);
+    if (delta.already_patched) __atomic_fetch_add(&gStats.already_patched, delta.already_patched, __ATOMIC_RELAXED);
+    if (delta.refused_mode)    __atomic_fetch_add(&gStats.refused_mode,    delta.refused_mode,    __ATOMIC_RELAXED);
+    if (delta.refused_opcode)  __atomic_fetch_add(&gStats.refused_opcode,  delta.refused_opcode,  __ATOMIC_RELAXED);
+    if (delta.refused_range)   __atomic_fetch_add(&gStats.refused_range,   delta.refused_range,   __ATOMIC_RELAXED);
+    if (delta.refused_cas)     __atomic_fetch_add(&gStats.refused_cas,     delta.refused_cas,     __ATOMIC_RELAXED);
+    if (delta.refused_fault)   __atomic_fetch_add(&gStats.refused_fault,   delta.refused_fault,   __ATOMIC_RELAXED);
+    if (delta.patched_ret)     __atomic_fetch_add(&gStats.patched_ret,     delta.patched_ret,     __ATOMIC_RELAXED);
+    if (delta.patched_br)      __atomic_fetch_add(&gStats.patched_br,      delta.patched_br,      __ATOMIC_RELAXED);
+    if (delta.patched_blr)     __atomic_fetch_add(&gStats.patched_blr,     delta.patched_blr,     __ATOMIC_RELAXED);
+    if (delta.patched_nop)     __atomic_fetch_add(&gStats.patched_nop,     delta.patched_nop,     __ATOMIC_RELAXED);
+    if (delta.patched_ldraa)   __atomic_fetch_add(&gStats.patched_ldraa,   delta.patched_ldraa,   __ATOMIC_RELAXED);
+    if (delta.patched_ldapr)   __atomic_fetch_add(&gStats.patched_ldapr,   delta.patched_ldapr,   __ATOMIC_RELAXED);
+    if (delta.patched_pstate)  __atomic_fetch_add(&gStats.patched_pstate,  delta.patched_pstate,  __ATOMIC_RELAXED);
+    if (delta.patched_batch)   __atomic_fetch_add(&gStats.patched_batch,   delta.patched_batch,   __ATOMIC_RELAXED);
+
+    mirrorStatsToTelemetry();
+    if (rc == SWPAC_PATCH_OK && (gStats.patched_total <= 16u || (gStats.patched_total & 0xffu) == 0u)) {
+        formatRow();
+    }
+    return (rc == SWPAC_PATCH_ERR_FAULT && ctx.last_cs_rc < 0) ? ctx.last_cs_rc : rc;
+}

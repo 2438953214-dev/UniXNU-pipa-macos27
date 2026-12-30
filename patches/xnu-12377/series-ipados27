@@ -1,0 +1,17 @@
+# Device XNU 12377 SW-PAC patches for iPadOS 27.0.1 (24A446) on pipa.
+# Same as series, except 08 is rebased onto the iPadOS 27 decmpfs.c (no macOS
+# cs_text_fixup_signed_copy context) and 14 (macOS addon daemons) is skipped.
+01-sw-pac-config-and-keys.patch
+02-sw-pac-canonical-pointers.patch
+03-sw-pac-sleh-synchronous.patch
+04-macos-4k-512g-user-va.patch
+05-macos-lockdown-mode-state-public.patch
+06-smp-clean-cpu-ttep.patch
+07-trace-gpubundles-open-cs.patch
+ipados27-08-decmpfs-swpac-verify-clean.patch
+09-swpac-skip-vmtc-revalidate.patch
+10-arm64e-iokit-kactive-ptmf.patch
+11-iodmacommand-dma-noncoherent.patch
+12-gpu-addon-verify-recreate.patch
+13-pipa-edge-prime-cpu.patch
+16-kernel-stack-32k.patch
